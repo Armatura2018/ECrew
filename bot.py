@@ -64,7 +64,10 @@ BRAND_LOGO_URL = os.getenv("BRAND_LOGO_URL", "").strip()
 ROBLOX_CLIENT_ID = os.getenv("ROBLOX_CLIENT_ID", "").strip()
 ROBLOX_CLIENT_SECRET = os.getenv("ROBLOX_CLIENT_SECRET", "").strip()
 ROBLOX_REDIRECT_URI = os.getenv("ROBLOX_REDIRECT_URI", "").strip()
-OAUTH_WEB_PORT = env_int("OAUTH_WEB_PORT", env_int("PORT", 8080))
+# Bothost's reverse-proxy route for zetnica.bothost.tech is configured for
+# port 8080. Do not inherit the generic PORT variable: on some Bothost
+# templates it is set to 3000 even when the domain proxy targets 8080.
+OAUTH_WEB_PORT = env_int("OAUTH_WEB_PORT", 8080)
 # Secure browser downloads. Set DOWNLOAD_PUBLIC_BASE_URL to the public HTTPS
 # origin assigned by Bothost (without a trailing slash), and set a long random
 # DOWNLOAD_SIGNING_SECRET. The web route is served by this same aiohttp app.
