@@ -64,9 +64,8 @@ BRAND_LOGO_URL = os.getenv("BRAND_LOGO_URL", "").strip()
 ROBLOX_CLIENT_ID = os.getenv("ROBLOX_CLIENT_ID", "").strip()
 ROBLOX_CLIENT_SECRET = os.getenv("ROBLOX_CLIENT_SECRET", "").strip()
 ROBLOX_REDIRECT_URI = os.getenv("ROBLOX_REDIRECT_URI", "").strip()
-# Bothost's reverse-proxy route for zetnica.bothost.tech is configured for
-# port 8080. Do not inherit the generic PORT variable: on some Bothost
-# templates it is set to 3000 even when the domain proxy targets 8080.
+# Bothost domain routing for zetnica.bothost.tech targets port 8080.
+# Keep this explicit: generic PORT may point at a different service port.
 OAUTH_WEB_PORT = env_int("OAUTH_WEB_PORT", 8080)
 # Secure browser downloads. Set DOWNLOAD_PUBLIC_BASE_URL to the public HTTPS
 # origin assigned by Bothost (without a trailing slash), and set a long random
@@ -784,21 +783,25 @@ class ZTechBot(commands.Bot):
 
         oauth_enabled = bool(ROBLOX_CLIENT_ID and ROBLOX_CLIENT_SECRET and ROBLOX_REDIRECT_URI)
         downloads_enabled = bool(DOWNLOAD_PUBLIC_BASE_URL and DOWNLOAD_SIGNING_SECRET)
-        if oauth_enabled or downloads_enabled:
-            app = web.Application(client_max_size=16 * 1024)
-            app["ztech_bot"] = self
-            if oauth_enabled:
-                app.router.add_get("/roblox/callback", roblox_oauth_callback)
-            if downloads_enabled:
-                app.router.add_get("/download/{token}", download_product_file)
-            self._oauth_runner = web.AppRunner(app, access_log=None)
-            await self._oauth_runner.setup()
-            site = web.TCPSite(self._oauth_runner, host="0.0.0.0", port=OAUTH_WEB_PORT)
-            await site.start()
-            log.info("ZTech HTTP endpoints listening on port %s (OAuth=%s, downloads=%s)",
-                     OAUTH_WEB_PORT, oauth_enabled, downloads_enabled)
-        else:
-            log.warning("HTTP features disabled: configure Roblox OAuth and/or DOWNLOAD_PUBLIC_BASE_URL + DOWNLOAD_SIGNING_SECRET.")
+        # Always bind the HTTP port expected by Bothost's reverse proxy. Previously
+        # the server was skipped entirely unless OAuth/download env vars were set,
+        # which made the domain return 502 Bad Gateway even while Discord was online.
+        app = web.Application(client_max_size=16 * 1024)
+        app["ztech_bot"] = self
+        app.router.add_get("/", health_check)
+        app.router.add_get("/health", health_check)
+        if oauth_enabled:
+            app.router.add_get("/roblox/callback", roblox_oauth_callback)
+        if downloads_enabled:
+            app.router.add_get("/download/{token}", download_product_file)
+        self._oauth_runner = web.AppRunner(app, access_log=None)
+        await self._oauth_runner.setup()
+        site = web.TCPSite(self._oauth_runner, host="0.0.0.0", port=OAUTH_WEB_PORT)
+        await site.start()
+        log.info("ZTech HTTP server listening on port %s (OAuth=%s, downloads=%s)",
+                 OAUTH_WEB_PORT, oauth_enabled, downloads_enabled)
+        if not downloads_enabled:
+            log.warning("Signed browser downloads are disabled: configure DOWNLOAD_PUBLIC_BASE_URL and DOWNLOAD_SIGNING_SECRET.")
 
     async def close(self) -> None:
         if self._oauth_runner is not None:
@@ -1029,6 +1032,11 @@ class ZTechBot(commands.Bot):
 
 
 bot = ZTechBot()
+
+
+async def health_check(request: web.Request) -> web.Response:
+    """Simple health endpoint for the Bothost reverse proxy."""
+    return web.Response(text="ZTech is online", content_type="text/plain")
 
 
 def make_download_token(user_id: int, product_id: int, expires_at: int) -> str:
@@ -2375,37 +2383,14 @@ class RetrieveProductView(discord.ui.View):
         self.add_item(RetrieveProductSelect(owner_id, products, lang))
 
 
-@bot.tree.command(name="retrieve", description="Open ZTech product retrieval")
-@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
+@bot.tree.command(name="retrieve", description="Open ZTech product retrieval in DM")
+@app_commands.allowed_contexts(guilds=False, dms=True, private_channels=True)
 async def retrieve_command(interaction: discord.Interaction) -> None:
-    lang = "ru" if str(interaction.locale).lower().startswith("ru") else "en"
+    # Retrieval is deliberately DM-only: never post a retrieval prompt in a server channel.
     if interaction.guild is not None:
-        if bot.user is None:
-            await interaction.response.send_message("Бот ещё запускается. Попробуйте позже.", ephemeral=True)
-            return
-        # Discord URL buttons cannot directly open a newly-created DM channel for
-        # every viewer. The bot profile link opens the bot profile, from which the
-        # member can open a DM; /retrieve is then run in that DM.
-        dm_url = f"https://discord.com/users/{bot.user.id}"
-        view = discord.ui.View(timeout=None)
-        view.add_item(discord.ui.Button(
-            label="Открыть ЛС с ZTech",
-            style=discord.ButtonStyle.link,
-            url=dm_url,
-        ))
-        embed = discord.Embed(
-            title="Получение купленного товара | ZTech",
-            description=(
-                "Нажмите кнопку ниже, откройте личные сообщения с ботом и отправьте `/retrieve`. "
-                "Выберите категорию и товар — бот пришлёт ZIP/RAR-файл прямо в личный чат.\n\n"
-                "Click below to open a DM with the bot, then run `/retrieve`. Choose your category and product, "
-                "and the bot will send the ZIP/RAR file directly in the DM."
-            ),
-            color=BRAND_COLOR,
-        )
-        await interaction.response.send_message(embed=embed, view=view)
+        await interaction.response.send_message("Используйте `/retrieve` только в личных сообщениях с ZTech.", ephemeral=True)
         return
-
+    lang = "ru" if str(interaction.locale).lower().startswith("ru") else "en"
     categories = bot.db.list_categories()
     if not categories:
         await interaction.response.send_message("Каталог пока пуст. / The catalog is empty.")
