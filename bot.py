@@ -759,10 +759,12 @@ class ZTechBot(commands.Bot):
     async def setup_hook(self) -> None:
         local_names = sorted(command.name for command in self.tree.get_commands())
         log.info("Application commands loaded locally (%s): %s", len(local_names), ", ".join(local_names) or "none")
+        # Global sync is required for application commands to be available in DMs.
+        global_synced = await self.tree.sync()
+        log.info("Global application commands synced (%s).", len(global_synced))
         if GUILD_ID:
             guild_obj = discord.Object(id=GUILD_ID)
-            # Commands are declared globally in this module and copied into the
-            # configured support server for near-instant guild command updates.
+            # Also copy commands to the configured server for near-instant guild updates.
             self.tree.copy_global_to(guild=guild_obj)
             synced = await self.tree.sync(guild=guild_obj)
             synced_names = sorted(command.name for command in synced)
@@ -771,8 +773,7 @@ class ZTechBot(commands.Bot):
                 GUILD_ID, len(synced_names), ", ".join(synced_names) or "none",
             )
         else:
-            synced = await self.tree.sync()
-            synced_names = sorted(command.name for command in synced)
+            synced_names = sorted(command.name for command in global_synced)
             log.warning("GUILD_ID is empty; global commands synced (%s): %s", len(synced_names), ", ".join(synced_names))
         # Re-register the staff approval buttons for applications still waiting after a restart.
         for row in self.db.pending_tickets():
@@ -2301,55 +2302,37 @@ class RetrieveProductSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=True)
+            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=interaction.guild is not None)
             return
         product_id = int(self.values[0])
         product = bot.db.product_by_id(product_id)
         if product is None or not bot.db.user_owns_product(self.owner_id, product):
-            await interaction.response.send_message("Лицензия на этот товар не найдена. / No license found.", ephemeral=True)
+            await interaction.response.send_message("Лицензия на этот товар не найдена. / No license found.", ephemeral=interaction.guild is not None)
             return
         stored = bot.db.storage_file(product_id)
         if stored is None:
-            await interaction.response.send_message("Файл этого товара ещё не загружен командой поддержки. / The file has not been uploaded yet.", ephemeral=True)
+            await interaction.response.send_message("Файл этого товара ещё не загружен командой поддержки. / The file has not been uploaded yet.", ephemeral=interaction.guild is not None)
             return
-        if not DOWNLOAD_PUBLIC_BASE_URL or not DOWNLOAD_SIGNING_SECRET:
-            await interaction.response.send_message("Загрузка пока не настроена на хостинге. / Downloads are not configured on the host yet.", ephemeral=True)
+        file_path = Path(stored["stored_path"]).resolve()
+        storage_root = (Path(os.getenv("DATA_DIR", "/app/data")) / "storage").resolve()
+        if storage_root not in file_path.parents or not file_path.is_file():
+            await interaction.response.send_message("Файл товара сейчас недоступен. Сообщите модератору. / Product file is unavailable.", ephemeral=interaction.guild is not None)
             return
-        expires = int(time.time()) + DOWNLOAD_LINK_TTL_SECONDS
-        token = make_download_token(self.owner_id, product_id, expires)
-        url = f"{DOWNLOAD_PUBLIC_BASE_URL}/download/{token}"
-        view = discord.ui.View(timeout=DOWNLOAD_LINK_TTL_SECONDS)
-        view.add_item(discord.ui.Button(label="Скачать файл / Download file", style=discord.ButtonStyle.link, url=url))
+        safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", str(stored["original_filename"]))[:120] or "product.zip"
         try:
-            dm = interaction.user.dm_channel or await interaction.user.create_dm()
-            await dm.send(
-                content=(
-                    f"Ссылка на **{product['name_ru']}** из ZTech. Она действует 5 минут; "
-                    "если срок истечёт, запросите новую через `/retrieve`.\n"
-                    f"Your download link for **{product['name_en']}**. It expires in 5 minutes; "
-                    "run `/retrieve` again if you need a new link."
-                ),
-                view=view,
+            await interaction.response.send_message(
+                content=(f"Ваш файл **{product['name_ru']}** из ZTech. / "
+                         f"Your ZTech product file: **{product['name_en']}**."),
+                file=discord.File(str(file_path), filename=safe_name),
+                ephemeral=interaction.guild is not None,
             )
         except discord.Forbidden:
-            await interaction.response.send_message(
-                "Не могу отправить ссылку в ЛС. Разрешите личные сообщения от участников этого сервера и повторите `/retrieve`. / "
-                "I couldn't DM the download link. Enable DMs from server members and run `/retrieve` again.",
-                ephemeral=True,
-            )
-            return
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Discord запретил отправку файла. Проверьте настройки личных сообщений.", ephemeral=interaction.guild is not None)
         except discord.HTTPException:
-            await interaction.response.send_message(
-                "Discord не смог отправить ссылку в ЛС. Попробуйте ещё раз позже. / "
-                "Discord couldn't send the DM. Please try again later.",
-                ephemeral=True,
-            )
-            return
-        await interaction.response.send_message(
-            "Готово! Ссылка на скачивание отправлена вам в личные сообщения. / "
-            "Done! The download link was sent to your DMs.",
-            ephemeral=True,
-        )
+            if not interaction.response.is_done():
+                await interaction.response.send_message("Discord не смог отправить файл. Попробуйте позже.", ephemeral=interaction.guild is not None)
+
 
 
 class RetrieveCategorySelect(discord.ui.Select):
@@ -2362,17 +2345,18 @@ class RetrieveCategorySelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=True)
+            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=interaction.guild is not None)
             return
         products = [p for p in bot.db.list_products(self.values[0])
                     if bot.db.user_owns_product(self.owner_id, p)]
         products = [p for p in products if bot.db.storage_file(int(p["id"])) is not None]
         if not products:
-            await interaction.response.send_message("В этой категории нет доступных вам файлов. / No downloadable licensed files in this category.", ephemeral=True)
+            await interaction.response.send_message("В этой категории нет доступных вам файлов. / No downloadable licensed files in this category.", ephemeral=interaction.guild is not None)
             return
         await interaction.response.send_message(
             "Выберите купленный товар. / Select your purchased product.",
-            view=RetrieveProductView(self.owner_id, products, self.lang), ephemeral=True,
+            view=RetrieveProductView(self.owner_id, products, self.lang),
+            ephemeral=interaction.guild is not None,
         )
 
 
@@ -2388,23 +2372,46 @@ class RetrieveProductView(discord.ui.View):
         self.add_item(RetrieveProductSelect(owner_id, products, lang))
 
 
-@bot.tree.command(name="retrieve", description="Get a secure download link for a product you own")
+@bot.tree.command(name="retrieve", description="Open ZTech product retrieval")
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def retrieve_command(interaction: discord.Interaction) -> None:
     lang = "ru" if str(interaction.locale).lower().startswith("ru") else "en"
+    if interaction.guild is not None:
+        if bot.user is None:
+            await interaction.response.send_message("Бот ещё запускается. Попробуйте позже.", ephemeral=True)
+            return
+        # Discord URL buttons cannot directly open a newly-created DM channel for
+        # every viewer. The bot profile link opens the bot profile, from which the
+        # member can open a DM; /retrieve is then run in that DM.
+        dm_url = f"https://discord.com/users/{bot.user.id}"
+        view = discord.ui.View(timeout=None)
+        view.add_item(discord.ui.Button(
+            label="Открыть ЛС с ZTech",
+            style=discord.ButtonStyle.link,
+            url=dm_url,
+        ))
+        embed = discord.Embed(
+            title="Получение купленного товара | ZTech",
+            description=(
+                "Нажмите кнопку ниже, откройте личные сообщения с ботом и отправьте `/retrieve`. "
+                "Выберите категорию и товар — бот пришлёт ZIP/RAR-файл прямо в личный чат.\n\n"
+                "Click below to open a DM with the bot, then run `/retrieve`. Choose your category and product, "
+                "and the bot will send the ZIP/RAR file directly in the DM."
+            ),
+            color=BRAND_COLOR,
+        )
+        await interaction.response.send_message(embed=embed, view=view)
+        return
+
     categories = bot.db.list_categories()
     if not categories:
-        await interaction.response.send_message("Каталог пока пуст. / The catalog is empty.", ephemeral=True)
-        return
-    if not DOWNLOAD_PUBLIC_BASE_URL or not DOWNLOAD_SIGNING_SECRET:
-        await interaction.response.send_message(
-            "Загрузка пока не настроена. Администратор должен задать DOWNLOAD_PUBLIC_BASE_URL и DOWNLOAD_SIGNING_SECRET на хостинге.",
-            ephemeral=True,
-        )
+        await interaction.response.send_message("Каталог пока пуст. / The catalog is empty.")
         return
     await interaction.response.send_message(
         "Выберите категорию товара. / Select a product category.",
-        view=RetrieveCategoryView(interaction.user.id, categories, lang), ephemeral=True,
+        view=RetrieveCategoryView(interaction.user.id, categories, lang),
     )
+
 
 
 @bot.tree.command(name="storage_add", description="Upload or replace a product ZIP/RAR file (Staff)")
