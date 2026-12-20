@@ -2305,6 +2305,7 @@ class RetrieveProductSelect(discord.ui.Select):
     def __init__(self, owner_id: int, products: list[sqlite3.Row], lang: str):
         self.owner_id = owner_id
         self.lang = lang
+        self.products_by_id = {int(row["id"]): row for row in products}
         options = [discord.SelectOption(
             label=(row["name_ru"] if lang == "ru" else row["name_en"])[:100],
             value=str(row["id"]),
@@ -2313,61 +2314,68 @@ class RetrieveProductSelect(discord.ui.Select):
 
     async def callback(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=interaction.guild is not None)
+            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=True)
             return
         product_id = int(self.values[0])
         product = bot.db.product_by_id(product_id)
         if product is None or not bot.db.user_owns_product(self.owner_id, product):
-            await interaction.response.send_message("Лицензия на этот товар не найдена. / No license found.", ephemeral=interaction.guild is not None)
+            await interaction.response.send_message("Лицензия на этот товар не найдена. / No license found.", ephemeral=True)
             return
         stored = bot.db.storage_file(product_id)
         if stored is None:
-            await interaction.response.send_message("Файл этого товара ещё не загружен командой поддержки. / The file has not been uploaded yet.", ephemeral=interaction.guild is not None)
+            await interaction.response.send_message("Файл этого товара ещё не загружен. / The product file has not been uploaded yet.", ephemeral=True)
             return
-        file_path = Path(stored["stored_path"]).resolve()
-        storage_root = (Path(os.getenv("DATA_DIR", "/app/data")) / "storage").resolve()
-        if storage_root not in file_path.parents or not file_path.is_file():
-            await interaction.response.send_message("Файл товара сейчас недоступен. Сообщите модератору. / Product file is unavailable.", ephemeral=interaction.guild is not None)
+        if bot.user is None:
+            await interaction.response.send_message("Бот ещё запускается. Попробуйте позже.", ephemeral=True)
             return
-        safe_name = re.sub(r"[^A-Za-z0-9._ -]", "_", str(stored["original_filename"]))[:120] or "product.zip"
-        try:
-            await interaction.response.send_message(
-                content=(f"Ваш файл **{product['name_ru']}** из ZTech. / "
-                         f"Your ZTech product file: **{product['name_en']}**."),
-                file=discord.File(str(file_path), filename=safe_name),
-                ephemeral=interaction.guild is not None,
-            )
-        except discord.Forbidden:
-            if not interaction.response.is_done():
-                await interaction.response.send_message("Discord запретил отправку файла. Проверьте настройки личных сообщений.", ephemeral=interaction.guild is not None)
-        except discord.HTTPException:
-            if not interaction.response.is_done():
-                await interaction.response.send_message("Discord не смог отправить файл. Попробуйте позже.", ephemeral=interaction.guild is not None)
 
+        # A Discord link button cannot silently open a DM or send a file.
+        # It opens the bot's profile/chat entry; the user can then message it.
+        chat_url = f"https://discord.com/users/{bot.user.id}"
+        view = discord.ui.View(timeout=None)
+        view.add_item(discord.ui.Button(
+            label="Открыть чат с ZTech / Open ZTech chat",
+            style=discord.ButtonStyle.link,
+            url=chat_url,
+        ))
+        name = product["name_ru"] if self.lang == "ru" else product["name_en"]
+        await interaction.response.edit_message(
+            content=(
+                f"Лицензия на **{name}** подтверждена. Нажмите кнопку ниже, чтобы открыть чат с ZTech.\n"
+                "License verified. Use the button below to open the ZTech chat."
+            ),
+            view=view,
+        )
 
 
 class RetrieveCategorySelect(discord.ui.Select):
     def __init__(self, owner_id: int, categories: list[sqlite3.Row], lang: str):
         self.owner_id = owner_id
         self.lang = lang
-        options = [discord.SelectOption(label=(row["name_ru"] if lang == "ru" else row["name_en"])[:100], value=row["key"])
-                   for row in categories[:25]]
+        options = [discord.SelectOption(
+            label=(row["name_ru"] if lang == "ru" else row["name_en"])[:100],
+            value=row["key"],
+        ) for row in categories[:25]]
         super().__init__(placeholder="Выберите категорию / Select a category", min_values=1, max_values=1, options=options)
 
     async def callback(self, interaction: discord.Interaction) -> None:
         if interaction.user.id != self.owner_id:
-            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=interaction.guild is not None)
+            await interaction.response.send_message("Это меню открыто другим пользователем.", ephemeral=True)
             return
-        products = [p for p in bot.db.list_products(self.values[0])
-                    if bot.db.user_owns_product(self.owner_id, p)]
-        products = [p for p in products if bot.db.storage_file(int(p["id"])) is not None]
+        products = [
+            p for p in bot.db.list_products(self.values[0])
+            if bot.db.user_owns_product(self.owner_id, p)
+            and bot.db.storage_file(int(p["id"])) is not None
+        ]
         if not products:
-            await interaction.response.send_message("В этой категории нет доступных вам файлов. / No downloadable licensed files in this category.", ephemeral=interaction.guild is not None)
+            await interaction.response.edit_message(
+                content="В этой категории нет доступных вам товаров с загруженными файлами. / No licensed downloadable products in this category.",
+                view=None,
+            )
             return
-        await interaction.response.send_message(
-            "Выберите купленный товар. / Select your purchased product.",
+        await interaction.response.edit_message(
+            content="Выберите купленный товар. / Select your licensed product.",
             view=RetrieveProductView(self.owner_id, products, self.lang),
-            ephemeral=interaction.guild is not None,
         )
 
 
@@ -2383,23 +2391,21 @@ class RetrieveProductView(discord.ui.View):
         self.add_item(RetrieveProductSelect(owner_id, products, lang))
 
 
-@bot.tree.command(name="retrieve", description="Open ZTech product retrieval in DM")
-@app_commands.allowed_contexts(guilds=False, dms=True, private_channels=True)
+@bot.tree.command(name="retrieve", description="Choose a licensed ZTech product")
+@app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
 async def retrieve_command(interaction: discord.Interaction) -> None:
-    # Retrieval is deliberately DM-only: never post a retrieval prompt in a server channel.
-    if interaction.guild is not None:
-        await interaction.response.send_message("Используйте `/retrieve` только в личных сообщениях с ZTech.", ephemeral=True)
-        return
     lang = "ru" if str(interaction.locale).lower().startswith("ru") else "en"
     categories = bot.db.list_categories()
     if not categories:
-        await interaction.response.send_message("Каталог пока пуст. / The catalog is empty.")
+        await interaction.response.send_message("Каталог пока пуст. / The catalog is empty.", ephemeral=interaction.guild is not None)
         return
+    # One public menu message: category selection edits this message into the
+    # product selector; product selection edits it into the public chat button.
     await interaction.response.send_message(
         "Выберите категорию товара. / Select a product category.",
         view=RetrieveCategoryView(interaction.user.id, categories, lang),
+        ephemeral=False,
     )
-
 
 
 @bot.tree.command(name="storage_add", description="Upload or replace a product ZIP/RAR file (Staff)")
